@@ -1,3 +1,4 @@
+import logging
 import os
 from pathlib import Path
 
@@ -27,6 +28,18 @@ music = None
 role_manager = None
 voice_assistant = None
 voice_sessions = {}
+
+
+def _safe_receive_log(record):
+    if isinstance(record.args, tuple):
+        record.args = tuple(type(arg).__name__ if isinstance(arg, BaseException) else arg
+                            for arg in record.args)
+    if record.exc_info and record.exc_info[0] is not None:
+        record.msg = f'{record.getMessage()} error={record.exc_info[0].__name__}'
+        record.args = ()
+        record.exc_info = record.exc_text = None
+    return True
+
 
 def init(voice_assistant_bool):
     load_dotenv()
@@ -101,8 +114,13 @@ async def on_voice_state_update(member, before, after):
         if session:
             await session.close()
     elif before.channel is None:
+        from dsbot.voice.stt import VadStartupError
+
         try:
             await get_voice_session(member.guild)
+        except VadStartupError as error:
+            print(f'Voice ERROR: vad_start guild={member.guild.id} channel={after.channel.id} '
+                  f'user={member.id} error={error.error_type}')
         except Exception as error:
             print(f'STT startup error={type(error).__name__}')
 
@@ -150,14 +168,19 @@ async def on_message(message):
         chat.remember_message(message)
 
 async def start_recording(message):
-    from dsbot.voice.sinks import StreamSink
-    from dsbot.voice.core import VoiceCommandInterface
+    from dsbot.voice.core import cleanup_previous_recordings
+    from dsbot.voice.stt import FatalVoiceError, VadStartupError
 
     vc = await music.join(message)
     if vc is None:
         return
     try:
         session = await get_voice_session(message.guild)
+    except VadStartupError as error:
+        channel_id = getattr(vc.channel, 'id', None)
+        print(f'Voice ERROR: vad_start guild={message.guild.id} channel={channel_id} '
+              f'user={message.author.id} error={error.error_type}')
+        return await message.reply('Не удалось загрузить детектор речи. Проверьте файл модели VAD.')
     except Exception as error:
         print(f'STT startup error={type(error).__name__}')
         return await message.reply('Не удалось загрузить STT. Проверьте настройки и файлы моделей.')
@@ -166,19 +189,52 @@ async def start_recording(message):
             return
         if vc.is_recording():
             return await message.reply('Запись уже идёт!')
+        if vc.recording_is_stopping():
+            return await message.reply('Предыдущая запись ещё останавливается. Попробуйте ещё раз.')
         await session.stop()
         if session.closed or not vc.is_connected() or vc.channel is None:
             return
-        sink = StreamSink(filters={'users': [message.author.id]})
-        vc.start_recording(sink, recording_finished, None)
-        interface = VoiceCommandInterface(vc, session, chat, music)
-        session.listener = await interface.start_listening(message, sink, message.author.id)
+        channel_id = vc.channel.id
+        try:
+            cleanup_previous_recordings(message.guild.id, channel_id, message.author.id)
+        except FatalVoiceError as error:
+            print(f'Voice ERROR: {error} channel={channel_id} user={message.author.id}')
+            return await message.reply('Не удалось удалить WAV предыдущей записи. Проверьте права на удаление.')
+        try:
+            await session.reset_detector(prepare_recording=True)
+        except Exception as error:
+            print(f'Voice ERROR: vad_reset_start guild={message.guild.id} channel={channel_id} '
+                  f'user={message.author.id} error={type(error).__name__}')
+            return await message.reply('Не удалось подготовить запись. Попробуйте ещё раз.')
+        if session.closed or not vc.is_connected() or vc.channel is None:
+            return
+        if not _start_voice_receiver(message, vc, session):
+            return await message.reply('Приём аудио завершился при запуске. Попробуйте ещё раз.')
 
-def recording_finished(sink, _context):
-    """PR3159 passes the sink; an extra argument avoids its empty-args bug."""
-    error = getattr(sink.client._reader, 'error', None)
+
+def _start_voice_receiver(message, vc, session):
+    from dsbot.voice.core import VoiceCommandInterface
+    from dsbot.voice.sinks import StreamSink
+
+    user_id = message.author.id
+    sink = StreamSink(channel_id=vc.channel.id, filters={'users': [user_id]})
+    for name in ('discord.voice.receive.reader', 'discord.voice.receive.router'):
+        logging.getLogger(name).addFilter(_safe_receive_log)
+    try:
+        vc.start_recording(sink, recording_finished, user_id)
+    except Exception as error:
+        print(f'Voice ERROR: receive channel={sink.channel_id} user={user_id} error={type(error).__name__}')
+        return False
+    if not vc.is_recording() or sink.reader.stop_requested:
+        return False
+    interface = VoiceCommandInterface(vc, session, chat, music)
+    session.listener = interface.start_listening(message, sink, user_id)
+    return True
+
+def recording_finished(sink, user_id):
+    error = sink.reader.error
     if error is not None:
-        print(f'STT receive error={type(error).__name__}')
+        print(f'Voice ERROR: receive channel={sink.channel_id} user={user_id} error={type(error).__name__}')
 
 async def stop_recording(message):
     voice_client = message.guild.voice_client

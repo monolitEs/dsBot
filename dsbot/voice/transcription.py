@@ -1,6 +1,7 @@
 """STT contract for complete mono PCM16/16kHz WAV recordings."""
 from abc import ABC, abstractmethod
 import asyncio
+from collections.abc import Callable
 import io
 from typing import Protocol
 import wave
@@ -16,7 +17,7 @@ class QuotaExceeded(SttError):
 
 class Transcriber(Protocol):
     async def start(self) -> None: ...
-    async def transcribe(self, wav: bytes) -> str: ...
+    async def transcribe(self, wav: bytes, *, is_active: Callable[[], bool] | None = None) -> str: ...
     async def close(self) -> None: ...
 
 
@@ -74,11 +75,16 @@ class SerializedTranscriber(ABC):
                     raise
                 self._started = True
 
-    async def transcribe(self, wav: bytes) -> str:
+    async def transcribe(self, wav: bytes, *, is_active: Callable[[], bool] | None = None) -> str:
+        def recognize_if_active():
+            if is_active is not None and not is_active():
+                return ''
+            return self._transcribe(wav)
+
         async with self._lock:
             if not self._started:
                 raise SttError('STT backend is not started')
-            return await run_blocking(self._transcribe, wav)
+            return await run_blocking(recognize_if_active)
 
     async def close(self) -> None:
         async with self._lock:

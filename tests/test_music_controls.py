@@ -32,14 +32,18 @@ class MusicControlsTests(unittest.TestCase):
                 self.assertEqual(self.voice.resume.call_count, int(paused))
 
     def test_stop_clears_only_active_guild_queue_and_keeps_idle_queue(self):
-        for playing, paused in [(False, False), (True, False), (False, True)]:
-            with self.subTest(playing=playing, paused=paused):
+        for playing, paused, recording in [
+            (False, False, False), (True, False, False), (False, True, False), (False, False, True),
+        ]:
+            with self.subTest(playing=playing, paused=paused, recording=recording):
                 self.voice.reset_mock()
                 self.voice.is_playing.return_value = playing
                 self.voice.is_paused.return_value = paused
+                self.voice.is_recording.return_value = recording
                 self.music.queues = {10: ['pending'], 20: ['other']}
                 self.assertIsNone(self.music.stop(self.message))
                 self.assertEqual(self.voice.stop.call_count, int(playing or paused))
+                self.assertEqual(self.voice.stop_recording.call_count, int(recording))
                 self.assertEqual(self.music.queues[10], [] if playing or paused else ['pending'])
                 self.assertEqual(self.music.queues[20], ['other'])
 

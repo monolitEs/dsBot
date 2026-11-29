@@ -3,6 +3,7 @@ import asyncio
 from contextlib import redirect_stdout
 import importlib.util
 import io
+import logging
 import shutil
 import subprocess
 import threading
@@ -235,6 +236,42 @@ class StreamTests(unittest.TestCase):
 
 @unittest.skipUnless(AVAILABLE, 'Requires bot runtime dependencies')
 class PlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tts_speaking_failure_logs_context_without_sdk_traceback(self):
+        from test_voice_receive import voice_client
+
+        vc = voice_client()
+        vc.encoder = object()
+        vc.loop = vc.client.loop = asyncio.get_running_loop()
+        vc._connection.ws = SimpleNamespace(speak=Mock(side_effect=RuntimeError('speaking details')))
+        vc.send_audio_packet = Mock()
+        guild = object()
+        message = SimpleNamespace(guild=guild, author=SimpleNamespace(id=42, voice=object()))
+        music = Music(None, None)
+        music.guild_voice_client[guild] = vc
+        logger = logging.getLogger('discord.player')
+
+        for wait in (False, True):
+            with self.subTest(wait=wait):
+                raw = io.StringIO()
+                handler = logging.StreamHandler(raw)
+                logger.addHandler(handler)
+                try:
+                    with patch.object(StreamingTTS, 'read', return_value=b''), \
+                            redirect_stdout(io.StringIO()) as output:
+                        await music.say(message, 'answer', wait=wait)
+                        await asyncio.to_thread(vc._player.join, 2)
+                    self.assertFalse(vc._player.is_alive())
+                    self.assertIn('Voice ERROR: tts_playback channel=9 user=42 error=RuntimeError',
+                                  output.getvalue())
+                    self.assertNotIn('speaking details', raw.getvalue())
+                    self.assertNotIn('Traceback', raw.getvalue())
+                finally:
+                    logger.removeHandler(handler)
+
+        with self.assertLogs('discord.player', level='ERROR') as ordinary:
+            AudioPlayer(discord.AudioSource(), vc)._speak(discord.SpeakingState.voice)
+        self.assertIn('Speaking call in player failed', ordinary.output[0])
+
     async def test_busy_playing_or_paused_voice_does_not_create_tts(self):
         for playing, paused in ((True, False), (False, True)):
             guild = object()
@@ -248,7 +285,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_play_rejection_cleans_source_without_network_request(self):
         guild = object()
-        message = SimpleNamespace(guild=guild, author=SimpleNamespace(voice=object()))
+        message = SimpleNamespace(guild=guild, author=SimpleNamespace(id=42, voice=object()))
         music = Music(None, None)
         music.guild_voice_client[guild] = Mock(
             is_playing=Mock(return_value=False), is_paused=Mock(return_value=False),

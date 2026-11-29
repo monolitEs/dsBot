@@ -50,7 +50,7 @@ class VadTests(unittest.TestCase):
             offset += size
         self.assertEqual(recordings, whole)
         expected = source.tobytes()[12 * 1024 - 9600:18 * 1024]
-        self.assertEqual(read_pcm(whole[0]), expected)
+        self.assertEqual(read_pcm(whole[0].wav), expected)
         self.assertFalse(fragmented.active)
         self.assertEqual(fragmented.phrase, b'')
         self.assertLess(len(fragmented.pending), 1024)
@@ -64,14 +64,21 @@ class VadTests(unittest.TestCase):
         self.assertEqual(len(completed), 1)
         self.assertIn('no_packets', self.output.getvalue())
         self.assertEqual(detector.feed(b'', 10.7), [])
-        self.assertLessEqual(len(read_pcm(completed[0])), 20 * 1024)
+        self.assertLessEqual(len(read_pcm(completed[0].wav)), 20 * 1024)
 
-    def test_long_phrase_is_not_cut_at_library_default_duration(self):
+    def test_continuous_speech_is_split_at_sixty_seconds_without_losing_pcm(self):
         detector = self.detector(itertools.chain(itertools.repeat(True, 3000), [False]))
-        self.assertEqual(detector.feed(stereo(np.ones(512 * 3000, dtype='<i2')), 0), [])
-        completed = detector.feed(stereo(np.zeros(512, dtype='<i2')), 96.032)
-        self.assertEqual(len(read_pcm(completed[0])), 3001 * 1024)
+        speech = np.ones(512 * 3000, dtype='<i2')
+        completed = detector.feed(stereo(speech), 0, 42, 9)
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(len(read_pcm(completed[0].wav)), 60 * 32000)
+        tail = np.zeros(512, dtype='<i2')
+        completed.extend(detector.feed(stereo(tail), 96.032, 42, 9))
+        self.assertEqual(b''.join(read_pcm(chunk.wav) for chunk in completed),
+                         np.concatenate([speech, tail]).tobytes())
+        self.assertEqual([chunk.continuation for chunk in completed], [False, True])
         self.assertEqual(detector.phrase, b'')
+        self.assertIn('duration_limit channel=9 user=42 duration_s=60.000', self.output.getvalue())
 
     def test_short_pause_and_resumed_speech_remain_one_phrase(self):
         # The model's smoothed speech decision stays true over a 320 ms pause.
@@ -87,7 +94,26 @@ class VadTests(unittest.TestCase):
         completed = detector.feed(stereo(tail), 1.28)
         self.assertEqual(len(completed), 1)
         expected = np.concatenate([first, pause, second, tail]).tobytes()
-        self.assertEqual(read_pcm(completed[0]), expected)
+        self.assertEqual(read_pcm(completed[0].wav), expected)
+
+    def test_exact_limit_marks_adjacent_speech_only_as_continuation(self):
+        for states, expected in (
+            ([True, True, True, False, True, False], [False, True, False]),
+            ([True, True, False, True, False], [False, False]),
+        ):
+            with self.subTest(states=states):
+                detector = self.detector(iter(states))
+                with patch.object(detector, 'MAX_PHRASE_BYTES', 2 * detector.window_bytes):
+                    pcm = stereo(np.repeat(np.array(states, dtype='<i2'), 512))
+                    completed = detector.feed(pcm, 0)
+                self.assertEqual([chunk.continuation for chunk in completed], expected)
+
+    def test_silence_after_exact_duration_limit_does_not_start_another_phrase(self):
+        detector = self.detector(iter([True, True, False]))
+        with patch.object(detector, 'MAX_PHRASE_BYTES', 2 * detector.window_bytes):
+            speech = stereo(np.ones(1024, dtype='<i2'))
+            self.assertEqual(len(detector.feed(speech, 0)), 1)
+            self.assertEqual(detector.feed(stereo(np.zeros(512, dtype='<i2')), 0.032), [])
 
     def test_reset_discards_partial_phrase_and_resampling_state(self):
         detector = self.detector(itertools.repeat(True))
