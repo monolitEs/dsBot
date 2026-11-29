@@ -12,8 +12,9 @@ class StreamingTTS(discord.AudioSource):
     FRAME_SIZE = 3840  # 20 ms, stereo PCM16 at 48 kHz.
     SILENCE = bytes(FRAME_SIZE)
 
-    def __init__(self, text):
+    def __init__(self, text, *, on_error=None):
         self._text = text
+        self._on_error = on_error
         self._frames = queue.Queue(maxsize=50)
         self._stopped = threading.Event()
         self._done = threading.Event()
@@ -41,7 +42,7 @@ class StreamingTTS(discord.AudioSource):
             decoder = subprocess.Popen(
                 ['ffmpeg', '-loglevel', 'error', '-f', 'mp3', '-i', 'pipe:0',
                  '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             self._decoder = decoder
         try:
@@ -82,12 +83,22 @@ class StreamingTTS(discord.AudioSource):
                 elapsed = time.monotonic() - self._start_time
                 print(f'TTS: Загрузка и подготовка всей речи: {elapsed:.3f} с')
         except Exception as error:
-            if not self._stopped.is_set():
-                print(f'TTS: Ошибка озвучки: {type(error).__name__}')
+            self._report_error(error)
         finally:
-            if chunks is not None:
-                chunks.close()
-            self._done.set()
+            try:
+                if chunks is not None:
+                    chunks.close()
+            except Exception as error:
+                self._report_error(error)
+            finally:
+                self._done.set()
+
+    def _report_error(self, error):
+        if not self._stopped.is_set():
+            if self._on_error is None:
+                print(f'TTS: Ошибка озвучки: {type(error).__name__}')
+            else:
+                self._on_error(error)
 
     def read(self):
         with self._lock:
